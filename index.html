@@ -570,15 +570,13 @@ function viewSettings() {
       <div class="card p-6 space-y-3">
         <h3 class="font-semibold">Google Calendar</h3>
         <p class="text-sm text-gray-600">${calLine}</p>
-        <p class="text-xs text-gray-500">Uses the Google Calendar connector of whoever is using this app on claude.ai. New and changed lessons go to that calendar and the student is invited by email. This is one way: the app writes to Google Calendar and never reads from it, so changes made in Calendar are not copied back.</p>
-        <button class="btn btn-outline" data-action="check-calendar">Check connection</button>
+        <p class="text-xs text-gray-500">In the real app, every new or changed lesson is added to the teacher's Google Calendar and the student gets an email invite.</p>
       </div>
       <div class="card p-6 space-y-3">
         <h3 class="font-semibold">Back up your data</h3>
         <p class="text-xs text-gray-500">Saves one file with all students, classes, lessons, invoices and settings, so you keep a copy outside this app. Do this every few weeks.</p>
         <div class="flex flex-wrap gap-2">
-          <button class="btn btn-primary" data-action="backup-drive">Save to Google Drive</button>
-          <button class="btn btn-outline" data-action="export-backup">Download file</button>
+          <button class="btn btn-primary" data-action="export-backup">Download file</button>
         </div>
         <p class="text-sm text-gray-600" id="backup-status"></p>
       </div>
