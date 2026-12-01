@@ -46,7 +46,7 @@
 // Data lives only in this browser (localStorage), starting from made-up sample students. Calendar, Drive and AI are off.
 (function () {
   'use strict';
-  const KEY = 'musiclife-demo-v1';
+  const KEY = 'musiclife-demo-v2'; // bump when the sample data changes
   const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
   const newId = () => Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
   const pad = (n) => String(n).padStart(2, '0');
@@ -112,7 +112,13 @@
       const st = students[i]; const ls = byStudentMonth[`${st.id}|${month}`] || [];
       const books = i === 2 && month === lastMonth ? 24.5 : 0;
       const total = ls.reduce((t, l) => t + l.price, 0) + books;
+      const firstLesson = ls[0]?.date || `${month}-01`;
+      const paidAmount = paidHow === 'full' ? total : paidHow === 'half' ? Math.round(total / 2) : 0;
+      const reminded = new Date(); reminded.setDate(reminded.getDate() - 6);
       s.invoices[newId()] = {
+        due_date: firstLesson, sent_date: status === 'draft' ? null : firstLesson,
+        payments: paidAmount ? [{ date: firstLesson, amount: paidAmount, method }] : [],
+        reminders: status === 'sent' && month === lastMonth && paidHow !== 'full' ? [ymd(reminded)] : [],
         student_ids: [st.id], student_names: st.name, month,
         lessons: ls.map((l) => ({ date: l.date, class_type: l.class_type, price: l.price, student_name: l.student_name })),
         book_cost: books, additional_fees: 0, additional_notes: '', masterclass_students: [], masterclass_student_ids: [],
@@ -200,6 +206,7 @@ const DEFAULT_SETTINGS = {
   invoice_thank_you_message: '',
   invoice_footer_note: 'Please have lesson fees ready for the first class of the month.\n\nPlease e-Transfer to your-studio@example.com or prepare cash',
   masterclass_note: '', masterclass_day_of_week: 2, masterclass_time: '6PM - 7PM', masterclass_price: 65,
+  payment_reminder_template: 'Hi {parent},\n\nJust a friendly reminder that the {month} lesson fees for {students} were due {due}, and {amount} is still outstanding.\n\nYou can e-Transfer or bring payment to the next lesson. If you have already paid, please ignore this message.\n\nThank you!',
 };
 
 // ---------- state ----------
@@ -357,15 +364,23 @@ function openModal(html, onMount) {
   if (onMount) onMount(root);
 }
 function closeModal() { const r = document.getElementById('modal-root'); if (r.innerHTML) { r.innerHTML = ''; render(); } }
-function confirmBox(title, text, okLabel, onOk) {
+function confirmBox(title, text, okLabel, onOk, okClass = 'btn-danger') {
   openModal(`<h2 class="text-lg font-bold mb-2">${esc(title)}</h2><p class="text-sm text-gray-600 mb-6">${esc(text)}</p>
-    <div class="flex justify-end gap-2"><button class="btn btn-outline" data-close>Cancel</button><button class="btn btn-danger" id="ok">${esc(okLabel)}</button></div>`,
+    <div class="flex justify-end gap-2"><button class="btn btn-outline" data-close>Cancel</button><button class="btn ${okClass}" id="ok">${esc(okLabel)}</button></div>`,
   (root) => root.querySelector('#ok').addEventListener('click', async (e) => { e.target.disabled = true; try { await onOk(); } catch (err) { toast(err.message); } closeModal(); }));
 }
 function toast(msg) {
   const el = document.createElement('div');
   el.className = 'fixed bottom-4 right-4 z-[60] bg-gray-900 text-white text-sm rounded-lg px-4 py-2 shadow-lg';
   el.textContent = msg; document.body.appendChild(el); setTimeout(() => el.remove(), 3500);
+}
+// Copies text; where the browser blocks that, selects it instead so Cmd+C / Ctrl+C works. Either way the user meant to send it.
+async function copyOrSelect(text, el, btn) {
+  try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied!'; }
+  catch {
+    if (el.select) el.select(); else { const r = document.createRange(); r.selectNodeContents(el); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); }
+    btn.textContent = 'Selected: press Cmd+C';
+  }
 }
 function formData(form) {
   const o = {};
@@ -400,7 +415,7 @@ function header(title, sub, right) {
 function statusBadge(status) {
   const c = { scheduled: 'bg-blue-50 text-blue-700', completed: 'bg-emerald-50 text-emerald-700', cancelled: 'bg-gray-100 text-gray-500',
     draft: 'bg-gray-100 text-gray-600', sent: 'bg-amber-50 text-amber-700', paid: 'bg-emerald-50 text-emerald-700',
-    active: 'bg-emerald-50 text-emerald-700', inactive: 'bg-gray-100 text-gray-500', no_invoice: 'bg-red-50 text-red-600' }[status] || 'bg-gray-100';
+    active: 'bg-emerald-50 text-emerald-700', inactive: 'bg-gray-100 text-gray-500', no_invoice: 'bg-red-50 text-red-600', overdue: 'bg-red-50 text-red-600' }[status] || 'bg-gray-100';
   return `<span class="badge ${c}">${esc(status === 'no_invoice' ? 'No invoice' : status)}</span>`;
 }
 function loading() {
@@ -418,8 +433,12 @@ function viewDashboard() {
   const invStatus = (sid) => {
     const inv = S.invoices.filter((i) => i.month === S.month && (i.student_ids || []).includes(sid));
     if (!inv.length) return 'no_invoice';
+    if (inv.some(isOverdue)) return 'overdue';
     return inv.find((i) => i.status === 'paid') ? 'paid' : inv.find((i) => i.status === 'sent') ? 'sent' : 'draft';
   };
+  const late = S.invoices.filter(isOverdue);
+  const lateAlert = late.length ? `<a href="#invoices" data-action="show-overdue" class="card bg-red-50 p-4 mb-6 flex items-center justify-between gap-3">
+      <span class="text-sm font-medium text-red-600">${late.length} overdue invoice${late.length === 1 ? '' : 's'}, ${money(late.reduce((s, i) => s + owingOf(i), 0))} still owing</span><span class="text-sm text-red-600">View</span></a>` : '';
   const rows = [...S.students].sort((a, b) => (a.status === b.status ? (a.name || '').localeCompare(b.name || '') : a.status === 'inactive' ? 1 : -1)).map((st) => {
     const ls = billable.filter((l) => l.student_id === st.id);
     return `<tr class="border-t border-gray-100"><td class="font-medium">${esc(st.name)} ${st.status === 'inactive' ? statusBadge('inactive') : ''}</td>
@@ -430,6 +449,7 @@ function viewDashboard() {
   return header('Dashboard', monthLabel(S.month), `<select class="input w-48" id="month">${monthOptions()}</select>
       <button class="btn btn-primary" data-action="new-lesson">+ Add Lesson</button>`) + loading() + `
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">${stat('Active Students', active)}${stat('Total Lessons', billable.length)}${stat('Completed', completed)}${stat('Revenue', money(revenue), 'text-amber-700')}</div>
+    ${lateAlert}
     <div class="grid lg:grid-cols-3 gap-6">
       <div class="card p-5 lg:col-span-2 overflow-x-auto"><h3 class="font-semibold mb-3">Students this month</h3>
         ${S.students.length ? `<table class="w-full text-sm"><thead class="text-left text-gray-500"><tr><th>Student</th><th>Lessons</th><th>Total</th><th>Invoice</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="text-sm text-gray-500">No students yet. Add your first student to get started.</p>'}
@@ -522,25 +542,92 @@ function invoiceMessage(inv) {
   msg += `\n${st.invoice_footer_note || DEFAULT_SETTINGS.invoice_footer_note}`;
   return msg;
 }
+// ----- payments, due dates and reminders -----
+// Invoices saved before payment history existed only have amount_paid: show that as one earlier payment.
+function paymentsOf(inv) {
+  if (Array.isArray(inv.payments)) return inv.payments;
+  const p = Number(inv.amount_paid) || 0;
+  return p > 0 ? [{ date: null, amount: p, method: inv.payment_method || '' }] : [];
+}
+function owingOf(inv) { return Math.max(0, (Number(inv.total_amount) || 0) - (Number(inv.amount_paid) || 0)); }
+function isOpen(inv) { return inv.status !== 'paid' && owingOf(inv) > 0.005; }
+// Fees are due at the student's first lesson of the month (the invoice footer says so); the invoice can override it.
+function defaultDue(month, lessons) { return (lessons || []).map((l) => l.date).filter(Boolean).sort()[0] || (month ? `${month}-01` : ''); }
+function dueOf(inv) { return inv.due_date || defaultDue(inv.month, inv.lessons); }
+function daysOverdue(inv) {
+  const due = dueOf(inv); const today = todayStr();
+  // Only an invoice the family has received can be late; drafts show under "Not sent yet" instead.
+  return isOpen(inv) && (inv.status || 'draft') !== 'draft' && due && today > due ? Math.round((parseYmd(today) - parseYmd(due)) / 86400000) : 0;
+}
+function isOverdue(inv) { return daysOverdue(inv) > 0; }
+function lastReminder(inv) { return (inv.reminders || []).slice(-1)[0] || ''; }
+function reminderMessage(inv) {
+  const first = studentById((inv.student_ids || [])[0]);
+  const due = dueOf(inv);
+  const fill = {
+    parent: (first?.parent_name || '').trim().split(/\s+/)[0] || 'there', students: inv.student_names || '',
+    month: inv.month ? monthLabel(inv.month) : '', amount: money(owingOf(inv)), total: money(inv.total_amount), due: due ? niceDate(due) : '',
+  };
+  return (S.settings.payment_reminder_template || DEFAULT_SETTINGS.payment_reminder_template).replace(/\{(\w+)\}/g, (m, k) => (k in fill ? fill[k] : m));
+}
+function paymentPatch(inv, payments) {
+  const paid = Math.round(payments.reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100) / 100;
+  const total = Number(inv.total_amount) || 0;
+  const status = paid > 0 && paid + 0.005 >= total ? 'paid'
+    : inv.status === 'paid' || (paid > 0 && (inv.status || 'draft') === 'draft') ? 'sent' : (inv.status || 'draft');
+  return { payments, amount_paid: paid, payment_method: payments.length ? payments[payments.length - 1].method : null, status };
+}
+async function adjustCredit(inv, delta) {
+  const ids = inv.student_ids || [];
+  for (const sid of ids) {
+    const st = studentById(sid);
+    if (st) await save('students', sid, { account_credit: (Number(st.account_credit) || 0) + delta / ids.length });
+  }
+}
+function invoiceLessons(ids, month) {
+  return S.lessons.filter((l) => ids.includes(l.student_id) && l.status !== 'cancelled' && inMonth(l.date, month)).sort((a, b) => a.date.localeCompare(b.date));
+}
+function lessonLines(lessons) { return lessons.map((l) => ({ date: l.date, class_type: l.class_type, price: Number(l.price) || 0, student_name: l.student_name })); }
+
 function viewInvoices() {
-  const list = S.invoices.filter((i) => (S.invoiceMonth === 'all' || i.month === S.invoiceMonth) && (S.invoiceStatus === 'all' || i.status === S.invoiceStatus))
+  const f = S.invoiceStatus;
+  const inScope = (i) => S.invoiceMonth === 'all' || i.month === S.invoiceMonth;
+  const matches = (i) => f === 'all' || (f === 'unpaid' ? isOpen(i) : f === 'overdue' ? isOverdue(i) : (i.status || 'draft') === f);
+  const list = S.invoices.filter((i) => inScope(i) && matches(i))
     .sort((a, b) => (b.month || '').localeCompare(a.month || '') || (a.student_names || '').localeCompare(b.student_names || ''));
-  const owing = list.reduce((s, i) => s + Math.max(0, (Number(i.total_amount) || 0) - (Number(i.amount_paid) || 0)), 0);
+  const scope = S.invoices.filter(inScope);
+  const open = scope.filter(isOpen); const late = scope.filter(isOverdue); const drafts = scope.filter((i) => (i.status || 'draft') === 'draft');
+  const owing = (arr) => money(arr.reduce((s, i) => s + owingOf(i), 0));
+  const thisMonth = ym(new Date());
+  const received = S.invoices.reduce((s, i) => s + paymentsOf(i).filter((p) => (p.date || '').slice(0, 7) === thisMonth).reduce((t, p) => t + (Number(p.amount) || 0), 0), 0);
+  const card = (label, value, sub, cls, status) => `<${status ? `button data-action="filter-invoices" data-status="${status}"` : 'div'} class="card p-5 text-left">
+      <div class="text-sm text-gray-500">${label}</div><div class="text-2xl font-bold mt-1 ${cls || ''}">${value}</div><div class="text-xs text-gray-500 mt-1">${sub}</div></${status ? 'button' : 'div'}>`;
+  const summary = `<div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+      ${card('Still owing', owing(open), `${open.length} unpaid invoice${open.length === 1 ? '' : 's'}`, 'text-amber-700', 'unpaid')}
+      ${card('Overdue', owing(late), `${late.length} past the due date`, late.length ? 'text-red-600' : '', 'overdue')}
+      ${card('Received', money(received), `in ${monthLabel(thisMonth)}`, 'text-emerald-700')}
+      ${card('Not sent yet', drafts.length, 'draft invoices', '', 'draft')}</div>`;
   const rows = list.map((i) => {
-    const paid = Number(i.amount_paid) || 0; const left = (Number(i.total_amount) || 0) - paid;
+    const paid = Number(i.amount_paid) || 0; const left = owingOf(i); const days = daysOverdue(i); const due = dueOf(i);
+    const openNow = isOpen(i); const rem = lastReminder(i); const remCount = (i.reminders || []).length;
+    const dueLine = !openNow ? '' : days ? `<div class="text-xs text-red-600 mt-1">${days} day${days === 1 ? '' : 's'} overdue</div>` : due ? `<div class="text-xs text-gray-500 mt-1">Due ${niceDate(due)}</div>` : '';
+    const remLine = openNow && rem ? `<div class="text-xs text-gray-500">Reminded ${niceDate(rem)}${remCount > 1 ? ` (${remCount} times)` : ''}</div>` : '';
     return `<tr class="border-t border-gray-100"><td class="font-medium">${esc(i.student_names)}</td><td>${i.month ? monthLabel(i.month) : ''}</td>
       <td>${money(i.total_amount)}${paid > 0 && left > 0.005 ? `<div class="text-xs text-gray-500">Paid ${money(paid)}, owing ${money(left)}</div>` : ''}</td>
-      <td>${statusBadge(i.status || 'draft')}${i.payment_method ? ` <span class="text-xs text-gray-500">${METHOD_LABEL[i.payment_method] || ''}</span>` : ''}</td>
+      <td>${statusBadge(i.status || 'draft')} ${days ? statusBadge('overdue') : ''}${i.payment_method ? ` <span class="text-xs text-gray-500">${METHOD_LABEL[i.payment_method] || ''}</span>` : ''}${dueLine}${remLine}</td>
       <td class="text-right whitespace-nowrap"><button class="btn btn-outline" data-action="view-invoice" data-id="${i.id}">Message</button>
-      ${i.status === 'draft' ? `<button class="btn btn-outline" data-action="mark-sent" data-id="${i.id}">Mark sent</button>` : ''}
-      ${i.status !== 'paid' ? `<button class="btn btn-outline" data-action="pay-invoice" data-id="${i.id}">Record payment</button>` : ''}
+      ${(i.status || 'draft') === 'draft' ? `<button class="btn btn-outline" data-action="mark-sent" data-id="${i.id}">Mark sent</button>` : ''}
+      ${openNow && (i.status || 'draft') !== 'draft' ? `<button class="btn btn-outline" data-action="remind-invoice" data-id="${i.id}">Reminder</button>` : ''}
+      ${openNow ? `<button class="btn btn-outline" data-action="pay-invoice" data-id="${i.id}">Record payment</button>`
+        : paymentsOf(i).length ? `<button class="btn btn-outline" data-action="pay-invoice" data-id="${i.id}">Payments</button>` : ''}
       <button class="btn btn-outline" data-action="edit-invoice" data-id="${i.id}">Edit</button>
       <button class="btn btn-outline text-red-600" data-action="delete-invoice" data-id="${i.id}">Delete</button></td></tr>`;
   }).join('');
-  return header('Invoices', `${list.length} invoices, ${money(owing)} outstanding`, `<select class="input w-44" id="invoice-month">${monthOptions(true)}</select>
-      <select class="input w-36" id="invoice-status"><option value="all">All statuses</option><option value="draft">Draft</option><option value="sent">Sent</option><option value="paid">Paid</option></select>
-      <button class="btn btn-primary" data-action="new-invoice">+ Create Invoice</button>`) + loading() +
-    `<div class="card p-2 overflow-x-auto">${rows ? `<table class="w-full text-sm"><thead class="text-left text-gray-500"><tr><th>Students</th><th>Month</th><th>Total</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="p-4 text-sm text-gray-500">No invoices.</p>'}</div>`;
+  return header('Invoices', `${list.length} invoice${list.length === 1 ? '' : 's'} shown`, `<select class="input w-44" id="invoice-month">${monthOptions(true)}</select>
+      <select class="input w-36" id="invoice-status"><option value="all">All statuses</option><option value="unpaid">Unpaid</option><option value="overdue">Overdue</option><option value="draft">Draft</option><option value="sent">Sent</option><option value="paid">Paid</option></select>
+      <button class="btn btn-outline" data-action="create-missing">Create missing</button>
+      <button class="btn btn-primary" data-action="new-invoice">+ Create Invoice</button>`) + loading() + summary +
+    `<div class="card p-2 overflow-x-auto">${rows ? `<table class="w-full text-sm"><thead class="text-left text-gray-500"><tr><th>Students</th><th>Month</th><th>Total</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="p-4 text-sm text-gray-500">No invoices match.</p>'}</div>`;
 }
 
 function viewSettings() {
@@ -564,6 +651,9 @@ function viewSettings() {
         <div><label class="label">Price per student</label><input class="input" type="number" step="0.01" name="masterclass_price" value="${esc(st.masterclass_price)}"></div>
       </div>
       <div><label class="label">Masterclass note</label><textarea class="input" rows="2" name="masterclass_note">${esc(st.masterclass_note)}</textarea></div>
+      <h3 class="font-semibold pt-2">Payment reminders</h3>
+      <div><label class="label">Reminder message</label><textarea class="input" rows="7" name="payment_reminder_template">${esc(st.payment_reminder_template)}</textarea>
+        <p class="text-xs text-gray-500 mt-1">{parent}, {students}, {month}, {amount} (still owing), {total} and {due} are filled in for each invoice.</p></div>
       <button class="btn btn-primary" type="submit">Save settings</button>
     </form>
     <div class="space-y-6">
@@ -744,7 +834,8 @@ function invoiceForm(inv) {
     : (inv?.masterclass_students || []).map((n) => S.students.find((s) => s.name === n)?.id).filter(Boolean));
   const price = Number(S.settings.masterclass_price ?? 65);
   openModal(`<h2 class="text-lg font-bold mb-4">${inv ? 'Edit' : 'Create'} Invoice</h2><form id="f" class="space-y-3">
-    <div><label class="label">Month</label><select class="input" name="month">${monthOptions()}</select></div>
+    <div class="grid grid-cols-2 gap-3"><div><label class="label">Month</label><select class="input" name="month">${monthOptions()}</select></div>
+    <div><label class="label">Due date</label><input class="input" type="date" name="due_date"></div></div>
     <div><label class="label">Students (tick M for masterclass)</label><div class="max-h-56 overflow-y-auto border border-gray-100 rounded-lg divide-y">${sortedStudents().map((s) =>
       `<div class="flex items-center justify-between px-3 py-2 text-sm"><label class="flex items-center gap-2"><input type="checkbox" data-st="${s.id}" ${chosen.has(s.id) ? 'checked' : ''}> ${esc(s.name)}</label>
       <label class="flex items-center gap-1 text-xs text-gray-500"><input type="checkbox" data-mc="${s.id}" ${master.has(s.id) ? 'checked' : ''}> M</label></div>`).join('')}</div></div>
@@ -754,10 +845,14 @@ function invoiceForm(inv) {
     <div class="rounded-lg bg-gray-50 p-3 text-sm" id="summary"></div>
     <div class="flex justify-end gap-2"><button type="button" class="btn btn-outline" data-close>Cancel</button><button class="btn btn-primary">${inv ? 'Save' : 'Create'}</button></div></form>`, (root) => {
     const f = root.querySelector('#f'); f.month.value = month;
+    // The due date follows the first lesson until the teacher sets one by hand.
+    let dueTouched = !!inv?.due_date; f.due_date.value = inv?.due_date || '';
+    f.due_date.addEventListener('input', () => { dueTouched = true; });
     const calc = () => {
       const ids = [...root.querySelectorAll('[data-st]:checked')].map((x) => x.dataset.st);
       const mcs = [...root.querySelectorAll('[data-mc]:checked')].map((x) => x.dataset.mc).filter((id) => ids.includes(id));
-      const lessons = S.lessons.filter((l) => ids.includes(l.student_id) && l.status !== 'cancelled' && inMonth(l.date, f.month.value)).sort((a, b) => a.date.localeCompare(b.date));
+      const lessons = invoiceLessons(ids, f.month.value);
+      if (!dueTouched) f.due_date.value = defaultDue(f.month.value, lessons);
       const lt = lessons.reduce((s, l) => s + (Number(l.price) || 0), 0);
       const total = lt + (Number(f.book_cost.value) || 0) + (Number(f.additional_fees.value) || 0) + mcs.length * price;
       root.querySelector('#summary').innerHTML = `${lessons.length} lessons ${money(lt)}${mcs.length ? `, masterclass ${mcs.length} x ${money(price)}` : ''}<div class="font-semibold mt-1">Total ${money(total)}</div>`;
@@ -768,10 +863,13 @@ function invoiceForm(inv) {
       e.preventDefault(); const { ids, mcs, lessons, total } = calc();
       if (!ids.length) { toast('Pick at least one student.'); return; }
       const d = formData(f);
+      // A changed total can turn a paid invoice back into an open one, or the other way round.
+      const paidSoFar = Number(inv?.amount_paid) || 0;
+      const status = !inv ? 'draft' : paidSoFar > 0 && paidSoFar + 0.005 >= total ? 'paid' : inv.status === 'paid' ? 'sent' : (inv.status || 'draft');
       const data = { student_ids: ids, student_names: ids.map((id) => studentById(id)?.name || '').join(', '), month: d.month,
-        lessons: lessons.map((l) => ({ date: l.date, class_type: l.class_type, price: Number(l.price) || 0, student_name: l.student_name })),
+        lessons: lessonLines(lessons), due_date: d.due_date || defaultDue(d.month, lessons),
         book_cost: d.book_cost || 0, additional_fees: d.additional_fees || 0, additional_notes: d.additional_notes,
-        masterclass_students: mcs.map((id) => studentById(id)?.name || ''), masterclass_student_ids: mcs, total_amount: total, status: inv?.status || 'draft', amount_paid: inv?.amount_paid || 0 };
+        masterclass_students: mcs.map((id) => studentById(id)?.name || ''), masterclass_student_ids: mcs, total_amount: total, status, amount_paid: paidSoFar };
       try { const saved = await save('invoices', inv?.id, data); closeModal(); if (!inv) messageView({ ...saved }); } catch (err) { toast(err.message); }
     };
   });
@@ -780,35 +878,86 @@ function messageView(inv) {
   const msg = invoiceMessage(inv);
   openModal(`<div class="flex justify-between items-center mb-3"><h2 class="text-lg font-bold">Invoice Message</h2><button class="btn btn-primary" id="copy">Copy Message</button></div>
     <pre class="whitespace-pre-wrap text-sm bg-gray-50 rounded-lg p-4 font-sans">${esc(msg)}</pre>
-    <p class="text-xs text-gray-500 mt-3">Copy this text and send it to the student or parent.</p>
+    <p class="text-xs text-gray-500 mt-3">Copy this text and send it to the student or parent. Copying a draft marks it as sent.</p>
     <div class="flex justify-end mt-4"><button class="btn btn-outline" data-close>Close</button></div>`, (root) => {
     root.querySelector('#copy').onclick = async (e) => {
-      try { await navigator.clipboard.writeText(msg); e.target.textContent = 'Copied!'; } catch { e.target.textContent = 'Select the text and copy it'; }
+      await copyOrSelect(msg, root.querySelector('pre'), e.target);
+      // Copying the message is how it gets sent, so a draft becomes sent.
+      if (inv.id && (inv.status || 'draft') === 'draft') {
+        try { await save('invoices', inv.id, { status: 'sent', sent_date: todayStr() }); inv.status = 'sent'; toast('Marked as sent.'); } catch (err) { toast(err.message); }
+      }
     };
   });
 }
 function paymentForm(inv) {
-  const left = (Number(inv.total_amount) || 0) - (Number(inv.amount_paid) || 0);
-  openModal(`<h2 class="text-lg font-bold mb-1">Record payment</h2><p class="text-sm text-gray-500 mb-4">${esc(inv.student_names)}, ${monthLabel(inv.month)}: ${money(left)} owing</p>
-    <form id="f" class="space-y-3"><div class="grid grid-cols-2 gap-3"><div><label class="label">Method</label><select class="input" name="method">${Object.entries(METHOD_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></div>
-    <div><label class="label">Amount received</label><input class="input" type="number" step="0.01" name="amount" value="${left.toFixed(2)}"></div></div>
+  const left = owingOf(inv); const pays = paymentsOf(inv); const openNow = left > 0.005;
+  const history = pays.length ? `<div class="mb-4"><div class="label">Payments so far</div><ul class="border border-gray-100 rounded-lg divide-y">${pays.map((p, idx) => `
+      <li class="flex items-center justify-between gap-2 px-3 py-2 text-sm"><span>${p.date ? niceDate(p.date) : 'Earlier'}: <span class="font-medium">${money(p.amount)}</span>
+      ${METHOD_LABEL[p.method] ? `<span class="text-gray-500">${METHOD_LABEL[p.method]}</span>` : ''}</span>
+      <button type="button" class="btn btn-outline text-red-600" data-remove-pay="${idx}">Remove</button></li>`).join('')}</ul></div>` : '';
+  const form = openNow ? `<form id="f" class="space-y-3"><div class="grid grid-cols-3 gap-3">
+      <div><label class="label">Method</label><select class="input" name="method">${Object.entries(METHOD_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></div>
+      <div><label class="label">Amount received</label><input class="input" type="number" step="0.01" min="0.01" name="amount" value="${left.toFixed(2)}"></div>
+      <div><label class="label">Date received</label><input class="input" type="date" name="date" value="${todayStr()}"></div></div>
     <p class="text-xs text-gray-500">Credit takes the amount from the students' account credit. Less than the full amount keeps the invoice open.</p>
-    <div class="flex justify-end gap-2"><button type="button" class="btn btn-outline" data-close>Cancel</button><button class="btn btn-primary">Save</button></div></form>`, (root) => {
-    root.querySelector('#f').onsubmit = async (e) => {
-      e.preventDefault(); const d = formData(e.target); const amount = d.amount ?? left;
+    <div class="flex justify-end gap-2"><button type="button" class="btn btn-outline" data-close>Cancel</button><button class="btn btn-primary">Save</button></div></form>`
+    : '<p class="text-sm text-emerald-700 mb-4">Paid in full.</p><div class="flex justify-end"><button class="btn btn-outline" data-close>Close</button></div>';
+  openModal(`<h2 class="text-lg font-bold mb-1">${openNow ? 'Record payment' : 'Payments'}</h2>
+    <p class="text-sm text-gray-500 mb-4">${esc(inv.student_names)}, ${inv.month ? monthLabel(inv.month) : ''}: ${money(inv.total_amount)} total, ${money(left)} owing</p>${history}${form}`, (root) => {
+    root.querySelectorAll('[data-remove-pay]').forEach((b) => b.addEventListener('click', async () => {
+      // Two clicks to remove, so a stray tap cannot undo a real payment.
+      if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = 'Click again to remove'; return; }
+      const idx = Number(b.dataset.removePay); const p = pays[idx]; b.disabled = true;
       try {
-        if (d.method === 'credit') {
-          for (const sid of inv.student_ids || []) {
-            const st = studentById(sid);
-            if (st) await save('students', sid, { account_credit: (Number(st.account_credit) || 0) - amount / (inv.student_ids.length || 1) });
-          }
-        }
-        const paid = (Number(inv.amount_paid) || 0) + amount;
-        await save('invoices', inv.id, { amount_paid: paid, payment_method: d.method, status: paid + 0.005 >= Number(inv.total_amount) ? 'paid' : 'sent' });
+        if (p.method === 'credit') await adjustCredit(inv, Number(p.amount) || 0);
+        await save('invoices', inv.id, paymentPatch(inv, pays.filter((_, k) => k !== idx)));
+        closeModal(); toast(p.method === 'credit' ? 'Payment removed and the credit given back.' : 'Payment removed.');
+      } catch (err) { toast(err.message); b.disabled = false; }
+    }));
+    const f = root.querySelector('#f'); if (!f) return;
+    f.onsubmit = async (e) => {
+      e.preventDefault(); const d = formData(f); const amount = Math.round((d.amount ?? left) * 100) / 100;
+      if (!(amount > 0)) { toast('Enter an amount above zero.'); return; }
+      const btn = e.submitter; if (btn) btn.disabled = true;
+      try {
+        if (d.method === 'credit') await adjustCredit(inv, -amount);
+        await save('invoices', inv.id, paymentPatch(inv, [...pays, { date: d.date || todayStr(), amount, method: d.method }]));
         closeModal();
-      } catch (err) { toast(err.message); }
+      } catch (err) { toast(err.message); if (btn) btn.disabled = false; }
     };
   });
+}
+function reminderView(inv) {
+  const rems = inv.reminders || [];
+  openModal(`<div class="flex justify-between items-center mb-3"><h2 class="text-lg font-bold">Payment reminder</h2><button class="btn btn-primary" id="copy">Copy message</button></div>
+    <textarea class="input" rows="9" id="reminder-text">${esc(reminderMessage(inv))}</textarea>
+    <p class="text-xs text-gray-500 mt-3">You can edit the text before copying. Copying records today as a reminder date.
+      ${rems.length ? `Reminded before: ${rems.map(niceDate).join(', ')}.` : 'No reminders sent yet.'} Change the wording for every reminder in Settings.</p>
+    <div class="flex justify-end mt-4"><button class="btn btn-outline" data-close>Close</button></div>`, (root) => {
+    root.querySelector('#copy').onclick = async (e) => {
+      const box = root.querySelector('#reminder-text'); await copyOrSelect(box.value, box, e.target);
+      if (lastReminder(inv) === todayStr()) return;
+      const next = [...rems, todayStr()];
+      try { await save('invoices', inv.id, { reminders: next }); inv.reminders = next; } catch (err) { toast(err.message); }
+    };
+  });
+}
+function createMissingInvoices() {
+  const month = S.invoiceMonth !== 'all' ? S.invoiceMonth : S.month;
+  const covered = new Set(S.invoices.filter((i) => i.month === month).flatMap((i) => i.student_ids || []));
+  const todo = sortedStudents().filter((s) => s.status !== 'inactive' && !covered.has(s.id) && invoiceLessons([s.id], month).length);
+  if (!todo.length) { toast(`Every student with lessons in ${monthLabel(month)} already has an invoice.`); return; }
+  confirmBox(`Create ${todo.length} draft invoice${todo.length === 1 ? '' : 's'}?`,
+    `${monthLabel(month)}: ${todo.map((s) => s.name).join(', ')}. Each one lists that student's lessons for the month. Add books, fees or masterclass with Edit.`, 'Create', async () => {
+      for (const s of todo) {
+        const lessons = invoiceLessons([s.id], month);
+        await save('invoices', null, { student_ids: [s.id], student_names: s.name, month, lessons: lessonLines(lessons), due_date: defaultDue(month, lessons),
+          book_cost: 0, additional_fees: 0, additional_notes: '', masterclass_students: [], masterclass_student_ids: [],
+          total_amount: lessons.reduce((t, l) => t + (Number(l.price) || 0), 0), status: 'draft', amount_paid: 0 });
+      }
+      S.invoiceMonth = month; S.invoiceStatus = 'all';
+      toast(`Created ${todo.length} draft invoice${todo.length === 1 ? '' : 's'}.`);
+    }, 'btn-primary');
 }
 
 // ---------- Base44 CSV import ----------
@@ -880,8 +1029,12 @@ document.addEventListener('click', async (e) => {
     case 'new-invoice': return invoiceForm();
     case 'edit-invoice': return invoiceForm(inv());
     case 'view-invoice': return messageView(inv());
-    case 'mark-sent': return save('invoices', id, { status: 'sent' }).catch((err) => toast(err.message));
+    case 'mark-sent': return save('invoices', id, { status: 'sent', sent_date: todayStr() }).catch((err) => toast(err.message));
     case 'pay-invoice': return paymentForm(inv());
+    case 'remind-invoice': return reminderView(inv());
+    case 'create-missing': return createMissingInvoices();
+    case 'filter-invoices': S.invoiceStatus = t.dataset.status; return render();
+    case 'show-overdue': S.invoiceStatus = 'overdue'; S.invoiceMonth = 'all'; return; // the link itself opens Invoices
     case 'delete-invoice': return confirmBox('Delete invoice?', 'This cannot be undone.', 'Delete', () => remove('invoices', id));
     case 'backup-drive': {
       const st = document.getElementById('backup-status');
