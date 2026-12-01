@@ -444,7 +444,8 @@ function viewDashboard() {
     return `<tr class="border-t border-gray-100"><td class="font-medium">${esc(st.name)} ${st.status === 'inactive' ? statusBadge('inactive') : ''}</td>
       <td>${ls.length}</td><td>${money(ls.reduce((s, l) => s + (Number(l.price) || 0), 0))}</td><td>${statusBadge(invStatus(st.id))}</td></tr>`;
   }).join('');
-  const recent = [...monthLessons].sort((a, b) => (b.date + (b.time || '')).localeCompare(a.date + (a.time || ''))).slice(0, 8).map((l) =>
+  // The 8 latest lessons of the month, listed earliest first.
+  const recent = [...monthLessons].sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || ''))).slice(-8).map((l) =>
     `<li class="flex justify-between py-2 border-t border-gray-100 text-sm"><span>${esc(l.student_name)} <span class="text-gray-400">${esc(l.class_type)}</span></span><span class="text-gray-500">${niceDate(l.date)} ${statusBadge(l.status)}</span></li>`).join('');
   return header('Dashboard', monthLabel(S.month), `<select class="input w-48" id="month">${monthOptions()}</select>
       <button class="btn btn-primary" data-action="new-lesson">+ Add Lesson</button>`) + loading() + `
