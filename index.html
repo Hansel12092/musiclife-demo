@@ -196,7 +196,7 @@
 const TZ = 'America/Vancouver';
 const CAL = 'Google Calendar';
 const VIEWS = [
-  ['dashboard', 'Dashboard'], ['students', 'Students'],
+  ['dashboard', 'Dashboard'], ['assistant', 'Assistant'], ['students', 'Students'],
   ['classes', 'Classes'], ['lessons', 'Lessons'], ['invoices', 'Invoices'], ['academy-settings', 'Settings'],
 ];
 const METHOD_LABEL = { etransfer: 'E-Transfer', cheque: 'Cheque', cash: 'Cash', credit: 'Credit' };
@@ -211,12 +211,13 @@ const DEFAULT_SETTINGS = {
 
 // ---------- state ----------
 const S = {
-  db: null, mcp: null, canWrite: true,
+  db: null, mcp: null, sample: null, canWrite: true,
   loaded: { students: false, classTypes: false, lessons: false, invoices: false },
   students: [], classTypes: [], lessons: [], invoices: [], settings: { ...DEFAULT_SETTINGS },
   view: 'dashboard', month: ym(new Date()), lessonStudent: 'all', selected: new Set(),
   invoiceMonth: 'all', invoiceStatus: 'all', studentSearch: '',
   calAccount: null, calState: 'unknown', calError: '',
+  assistant: { messages: [], busy: false },
   banner: '',
 };
 
@@ -685,10 +686,27 @@ function viewSettings() {
   </div>`;
 }
 
+function viewAssistant() {
+  const msgs = S.assistant.messages.map((m, idx) => {
+    if (m.role === 'user') return `<div class="flex justify-end"><div class="bg-amber-600 text-white rounded-2xl px-4 py-2 max-w-[80%] text-sm whitespace-pre-wrap">${esc(m.text)}</div></div>`;
+    const props = (m.proposals || []).map((p) => `<li class="border border-gray-100 rounded-lg p-3 text-sm">
+      <div class="font-medium">${esc(p.student_name)} <span class="text-gray-400">${esc(p.class_type)}</span></div>
+      <div class="text-gray-600">${esc(p.change_summary)}</div>
+      <div class="text-xs text-gray-400 mt-1">${niceDate(p.before.date)} ${niceTime(p.before.time)} &rarr; ${niceDate(p.after.date)} ${niceTime(p.after.time)} (${esc(p.after.status)})</div></li>`).join('');
+    const actions = m.proposals?.length && !m.applied ? `<div class="flex gap-2 mt-3"><button class="btn btn-primary" data-action="apply-proposals" data-idx="${idx}">Apply ${m.proposals.length} change(s)</button><button class="btn btn-outline" data-action="discard-proposals" data-idx="${idx}">Discard</button></div>` : '';
+    return `<div><div class="bg-white border border-gray-100 rounded-2xl px-4 py-3 max-w-[90%] text-sm"><div class="whitespace-pre-wrap">${esc(m.text)}</div>
+      ${props ? `<ul class="mt-3 space-y-2">${props}</ul>` : ''}${actions}${m.applied ? `<p class="text-xs text-emerald-700 mt-2">${esc(m.applied)}</p>` : ''}</div></div>`;
+  }).join('');
+  return header('Schedule Assistant', 'Ask in plain words, for example "Move Amy\'s lesson next Tuesday to Thursday at 4pm". Nothing changes until you press Apply.') +
+    (!S.sample ? '<p class="text-sm text-amber-700 mb-4">The assistant is turned off in this demo. In the real app, type a change like the example above, check what it suggests, then press Apply.</p>' : '') +
+    `<div class="card p-4 space-y-3 min-h-[240px] mb-4">${msgs || '<p class="text-sm text-gray-400">No messages yet.</p>'}${S.assistant.busy ? '<p class="text-sm text-gray-400">Thinking...</p>' : ''}</div>
+    <form id="assistant-form" class="flex gap-2"><input class="input" name="message" maxlength="1000" placeholder="What should change?" ${S.assistant.busy || !S.sample ? 'disabled' : ''}><button class="btn btn-primary" ${S.assistant.busy || !S.sample ? 'disabled' : ''}>Send</button></form>`;
+}
+
 function render() {
   renderNav(); renderBanner();
   const v = { dashboard: viewDashboard, students: viewStudents, classes: viewClasses, lessons: viewLessons,
-    invoices: viewInvoices, 'academy-settings': viewSettings }[S.view] || viewDashboard;
+    invoices: viewInvoices, 'academy-settings': viewSettings, assistant: viewAssistant }[S.view] || viewDashboard;
   const focused = document.activeElement?.id;
   document.getElementById('view').innerHTML = v();
   const m = document.getElementById('month'); if (m) m.value = S.month;
@@ -961,6 +979,80 @@ function createMissingInvoices() {
     }, 'btn-primary');
 }
 
+// ---------- assistant ----------
+async function askAssistant(text) {
+  S.assistant.messages.push({ role: 'user', text }); S.assistant.busy = true; render();
+  const today = todayStr();
+  const upcoming = S.lessons.filter((l) => l.date >= today).sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || ''))).slice(0, 200);
+  if (!upcoming.length) {
+    S.assistant.messages.push({ role: 'assistant', text: 'There are no upcoming lessons on the schedule, so there is nothing for me to change. Add a lesson under Lessons first.' });
+    S.assistant.busy = false; render(); return;
+  }
+  const rows = upcoming.map((l) => `${l.id} | ${l.date} | ${l.time || 'no time'} | ${l.duration_minutes || 60} min | ${l.status || 'scheduled'} | ${l.student_name || 'Unknown student'} | ${l.class_type || 'Lesson'}`).join('\n');
+  const prompt = `You are the scheduling assistant for ${S.settings.academy_name || 'MusicLife Academy'}, a private music school. The teacher manages lessons and wants to change them by chatting with you.
+
+Today is ${today} (${parseYmd(today).toLocaleDateString('en-US', { weekday: 'long' })}). All times are in the America/Vancouver time zone.
+
+CURRENT LESSONS
+Each line is: lesson id | date (YYYY-MM-DD) | time (HH:MM, 24 hour) | duration in minutes | status | student name | class type
+${rows}
+
+RULES
+- Only use lesson ids that appear in CURRENT LESSONS. Never invent an id.
+- Include only fields that change: date, time, duration_minutes, status.
+- Dates are YYYY-MM-DD, times HH:MM 24 hour. "cancel" sets status "cancelled"; "reinstate" sets "scheduled".
+- Resolve relative dates ("next Tuesday", "a week later") using today's date.
+- change_summary is one short plain sentence, for example "Moved from Tue Nov 17 to Thu Nov 19 at 16:00".
+- If the request is ambiguous, names a student with several matching lessons, or matches nothing, return NO proposals and ask one short clarifying question in reply.
+- reply is a short friendly sentence. If you propose changes, say they still need the teacher's confirmation. Never claim anything was saved.
+
+THE TEACHER'S REQUEST
+${text}
+
+Answer with JSON only, exactly this shape:
+{"reply": string, "proposals": [{"lesson_id": string, "change_summary": string, "date"?: string, "time"?: string, "duration_minutes"?: number, "status"?: string}]}`;
+  try {
+    let out;
+    try { out = await S.sample.json(prompt); } catch (e) {
+      if (e?.code === 'not_granted' || e?.code === 'rate_limited') throw e;
+      const r = await S.sample(prompt); out = JSON.parse((r.text || '').replace(/^```(json)?|```$/g, '').trim());
+    }
+    const byId = new Map(upcoming.map((l) => [l.id, l]));
+    const proposals = [];
+    for (const p of out?.proposals || []) {
+      const l = byId.get(p?.lesson_id); if (!l) continue;
+      const ch = {};
+      if (/^\d{4}-\d{2}-\d{2}$/.test(p.date || '') && p.date !== l.date) ch.date = p.date;
+      if (/^\d{2}:\d{2}$/.test(p.time || '') && p.time !== (l.time || '').slice(0, 5)) ch.time = p.time;
+      const dur = Number(p.duration_minutes);
+      if (Number.isFinite(dur) && dur >= 15 && dur <= 480 && dur !== Number(l.duration_minutes)) ch.duration_minutes = dur;
+      if (['scheduled', 'completed', 'cancelled'].includes(p.status) && p.status !== l.status) ch.status = p.status;
+      if (!Object.keys(ch).length) continue;
+      proposals.push({ lesson_id: l.id, student_name: l.student_name, class_type: l.class_type, change_summary: p.change_summary || 'Schedule change', changes: ch,
+        before: { date: l.date, time: l.time, status: l.status || 'scheduled' }, after: { date: ch.date ?? l.date, time: ch.time ?? l.time, status: ch.status ?? l.status ?? 'scheduled' } });
+    }
+    S.assistant.messages.push({ role: 'assistant', text: out?.reply || 'Here is what I found.', proposals: proposals.slice(0, 20) });
+  } catch (e) {
+    S.assistant.messages.push({ role: 'assistant', text: e?.code === 'rate_limited' ? 'Too many requests just now. Try again in a minute.' : e?.code === 'not_granted' ? 'The assistant was not allowed for this page.' : `Something went wrong: ${e?.message || e}` });
+  }
+  S.assistant.busy = false; render();
+}
+async function applyProposals(idx) {
+  const m = S.assistant.messages[idx]; if (!m?.proposals?.length) return;
+  m.applied = 'Saving...'; render();
+  try {
+    for (const p of m.proposals) {
+      const l = S.lessons.find((x) => x.id === p.lesson_id); if (!l) continue;
+      const ch = { ...p.changes };
+      if (ch.duration_minutes && l.hourly_rate) ch.price = (ch.duration_minutes / 60) * Number(l.hourly_rate);
+      const saved = await save('lessons', l.id, ch);
+      await pushLesson({ ...saved, id: l.id });
+    }
+    m.applied = `Saved ${m.proposals.length} change(s)${S.mcp ? ' and updated Google Calendar' : ''}.`;
+  } catch (e) { m.applied = `Could not save: ${e.message}`; }
+  render();
+}
+
 // ---------- Base44 CSV import ----------
 const IMPORT = {
   ClassType: { coll: 'classTypes', json: [], num: ['default_price'] },
@@ -1033,6 +1125,8 @@ document.addEventListener('click', async (e) => {
     case 'mark-sent': return save('invoices', id, { status: 'sent', sent_date: todayStr() }).catch((err) => toast(err.message));
     case 'pay-invoice': return paymentForm(inv());
     case 'remind-invoice': return reminderView(inv());
+    case 'apply-proposals': return applyProposals(Number(t.dataset.idx));
+    case 'discard-proposals': S.assistant.messages[Number(t.dataset.idx)].proposals = []; return render();
     case 'create-missing': return createMissingInvoices();
     case 'filter-invoices': S.invoiceStatus = t.dataset.status; return render();
     case 'show-overdue': S.invoiceStatus = 'overdue'; S.invoiceMonth = 'all'; return; // the link itself opens Invoices
@@ -1085,6 +1179,8 @@ document.addEventListener('submit', async (e) => {
     e.preventDefault(); const d = formData(e.target);
     if (!S.db) { toast('Saving is not available in this view.'); return; }
     try { await S.db.doc('config/settings').set(clean({ ...S.settings, ...d, masterclass_day_of_week: Number(d.masterclass_day_of_week) })); toast('Settings saved.'); } catch (err) { toast(err.message); }
+  } else if (e.target.id === 'assistant-form') {
+    e.preventDefault(); const text = e.target.message.value.trim(); if (text) askAssistant(text);
   }
 });
 function route() {
@@ -1106,8 +1202,8 @@ async function start() {
   S.view = VIEWS.some(([id]) => id === location.hash.replace('#', '')) ? location.hash.replace('#', '') : 'dashboard';
   render();
   if (!window.claude?.use) { renderBanner(); return; }
-  const [db, mcp, user] = await Promise.all(['db', 'mcp', 'user'].map((n) => window.claude.use(n).catch(() => null)));
-  S.db = db; S.mcp = mcp;
+  const [db, mcp, sample, user] = await Promise.all(['db', 'mcp', 'sample', 'user'].map((n) => window.claude.use(n).catch(() => null)));
+  S.db = db; S.mcp = mcp; S.sample = sample;
   if (user?.can) { try { const w = await user.can('data.write'); if (w === false) S.canWrite = false; } catch { /* not told */ } }
   render();
   if (!db) return;
